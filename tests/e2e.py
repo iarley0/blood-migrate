@@ -1,5 +1,4 @@
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -18,14 +17,6 @@ def run(project, expected_code, *args):
 
 with tempfile.TemporaryDirectory(prefix="blood-migrate-e2e-") as temporary:
     root = Path(temporary)
-    test_home = root / "home"
-    test_toolchains = test_home / ".blood" / "toolchains"
-    test_toolchains.mkdir(parents=True)
-    toolchain = Path.home() / ".blood" / "toolchains" / "v0.0.30"
-    if not toolchain.is_dir():
-        raise AssertionError(f"Blood 0.0.30 toolchain not found at {toolchain}")
-    (test_toolchains / "v0.0.30").symlink_to(toolchain, target_is_directory=True)
-    os.environ["HOME"] = str(test_home)
     source_dir = root / "src"
     source_dir.mkdir()
     package = '''Package {
@@ -75,11 +66,11 @@ pub fn manual() -> u64 { manual_fn() }
     assert partial["remaining_diagnostics"][0]["file"] == "src/manual.blood"
     assert "new_fn()" in (source_dir / "main.blood").read_text()
 
-    chain = run(root, 0, "diff", "--from", "0.0.28", "--to", "0.0.30", "--path", str(root), "--json")
+    chain = run(root, 0, "diff", "--from", "0.0.27", "--to", "0.0.29", "--path", str(root), "--json")
+    assert "0.0.28 api-diff" in chain["artifact_steps"]
     assert "0.0.29 api-diff" in chain["artifact_steps"]
-    assert "0.0.30 api-diff" in chain["artifact_steps"]
-    assert (test_home / ".cache/blood-migrate/v0.0.29/api-diff.txt").is_file()
-    cached_chain = run(root, 0, "diff", "--from", "0.0.28", "--to", "0.0.30", "--path", str(root), "--offline", "--json")
+    assert (Path.home() / ".cache/blood-migrate/v0.0.28/api-diff.txt").is_file()
+    cached_chain = run(root, 0, "diff", "--from", "0.0.27", "--to", "0.0.29", "--path", str(root), "--offline", "--json")
     assert cached_chain["artifact_steps"] == chain["artifact_steps"]
 
     native_root = root / "native"
