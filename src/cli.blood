@@ -40,7 +40,7 @@ fn parse_args(args: Vec<str>) -> Parsed {
     while (i < args.len()) {
         let arg = args[i]
         if arg == "--json" { json = true; i += 1; continue }
-        if arg == "--offline" { i += 1; continue }
+        if arg == "--offline" { request.offline = true; i += 1; continue }
         if arg == "--dry-run" {
             if request.mode is .Apply { request.mode = .Plan }
             i += 1
@@ -74,13 +74,22 @@ fn parse_args(args: Vec<str>) -> Parsed {
 }
 
 fn usage() -> str {
-    "Usage:\n  blood-migrate plan --to VERSION [--from VERSION] [--path DIR] [--api-diff FILE] [--upgrade-md FILE] [--json]\n  blood-migrate apply --to VERSION [--from VERSION] [--path DIR] [--allow-dirty] [--max-passes N] [--no-native-rewrite] [--offline] [--dry-run] [--api-diff FILE] [--upgrade-md FILE] [--json]\n  blood-migrate diff --from VERSION --to VERSION [--api-diff FILE] [--upgrade-md FILE] [--json]\n"
+    "Usage:\n  blood-migrate plan --to VERSION [--from VERSION] [--path DIR] [--offline] [--api-diff FILE] [--upgrade-md FILE] [--json]\n  blood-migrate apply --to VERSION [--from VERSION] [--path DIR] [--allow-dirty] [--max-passes N] [--no-native-rewrite] [--offline] [--dry-run] [--api-diff FILE] [--upgrade-md FILE] [--json]\n  blood-migrate diff --from VERSION --to VERSION [--offline] [--api-diff FILE] [--upgrade-md FILE] [--json]\n"
 }
 
 test "apply dry-run is dispatched as a plan" {
     let parsed = parse_args(["apply", "--to", "0.0.30", "--dry-run"])
     if parsed.request is .Some(request) {
         assert request.mode is .Plan
+    } else {
+        assert false
+    }
+}
+
+test "offline flag is preserved in the request" {
+    let parsed = parse_args(["diff", "--from", "0.0.1", "--to", "0.0.3", "--offline"])
+    if parsed.request is .Some(request) {
+        assert request.offline
     } else {
         assert false
     }

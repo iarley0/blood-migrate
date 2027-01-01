@@ -17,6 +17,7 @@ pub struct Request {
     pub max_passes: u64 = 5
     pub allow_dirty: bool = false
     pub native_rewrite: bool = true
+    pub offline: bool = false
     pub api_diff: Option<str> = .None
     pub upgrade_md: Option<str> = .None
 }
@@ -48,7 +49,15 @@ pub fn execute(request: Request) -> Outcome
     let from_patch = version_patch(from) ?? return failed(from, to, "versions must use 0.0.x")
     let to_patch = version_patch(to) ?? return failed(from, to, "versions must use 0.0.x")
     if to_patch < from_patch { return failed(from, to, "--to must be the same version or newer than --from") }
-    let (rules, upgrade, artifact_steps) = load_artifacts(request, from, to, from_patch, to_patch)?
+    let (rules, upgrade, artifact_steps, missing_version) = load_artifacts(request, from, to, from_patch, to_patch)?
+    if missing_version is .Some(version) {
+        let message = if request.offline {
+            "missing local api-diff for $version while --offline; use --api-diff or rerun online"
+        } else {
+            "could not retrieve api-diff for $version; check network access or pass --api-diff"
+        }
+        return failed(from, to, message)
+    }
     let report = blood_migrate.report.empty(from, to)
     report.artifact_steps = artifact_steps
     if request.mode is .Diff {
@@ -169,12 +178,13 @@ fn load_artifacts(
     to: str,
     from_patch: u64,
     to_patch: u64,
-) -> (Vec<blood_migrate.diff_parser.MigrationRule>, str, Vec<str>)
+) -> (Vec<blood_migrate.diff_parser.MigrationRule>, str, Vec<str>, Option<str>)
     needs { blood_migrate.services.MigrateFs, blood_migrate.services.ArtifactFetcher }
     fails { std.sys.IoError, std.Malformed } {
     let rules: Vec<blood_migrate.diff_parser.MigrationRule> = []
     let steps: Vec<str> = []
     let upgrade = ""
+    let missing_version: Option<str> = .None
     if request.api_diff is .Some(local_diff) {
         let diff_path = local_path(request.path, local_diff)
         let diff = blood_migrate.services.MigrateFs.read_text(diff_path)?
@@ -184,22 +194,25 @@ fn load_artifacts(
     } else if from_patch < to_patch {
         for patch in from_patch + 1..=to_patch {
             let version = version_for(patch)
-            if blood_migrate.services.ArtifactFetcher.read(version, "api-diff.txt")? is .Some(diff) {
+            if blood_migrate.services.ArtifactFetcher.read(version, "api-diff.txt", request.offline)? is .Some(diff) {
                 let parsed = blood_migrate.diff_parser.parse(diff)
                 for rule in parsed { rules.push(copy_rule(rule)) }
                 steps.push("$version api-diff")
-                if blood_migrate.services.ArtifactFetcher.read(version, "UPGRADE.md")? is .Some(notes) {
+                if blood_migrate.services.ArtifactFetcher.read(version, "UPGRADE.md", request.offline)? is .Some(notes) {
                     upgrade = notes.clone()
                 }
+            } else {
+                missing_version = .Some(version)
+                break
             }
         }
     }
     if request.upgrade_md is .Some(local_upgrade) {
         upgrade = blood_migrate.services.MigrateFs.read_text(local_path(request.path, local_upgrade))?
     } else if upgrade.is_empty() {
-        upgrade = blood_migrate.services.ArtifactFetcher.read(to, "UPGRADE.md")? ?? ""
+        upgrade = blood_migrate.services.ArtifactFetcher.read(to, "UPGRADE.md", request.offline)? ?? ""
     }
-    (rules, upgrade, steps)
+    (rules, upgrade, steps, missing_version)
 }
 
 fn plan_all(

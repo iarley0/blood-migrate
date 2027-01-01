@@ -58,18 +58,44 @@ pub layer MigrateProc.Fake: MigrateProc {
 }
 
 pub service ArtifactFetcher {
-    fn read(version: str, name: str) -> Option<str> fails { std.sys.IoError, std.Malformed }
+    fn read(version: str, name: str, offline: bool) -> Option<str> fails { std.sys.IoError, std.Malformed }
 }
 
-pub layer ArtifactFetcher.Live: ArtifactFetcher needs { std.sys.Env, std.sys.Fs } {
-    fn read(version: str, name: str) -> Option<str> fails { std.sys.IoError, std.Malformed } {
-        let home = std.sys.Env.var("HOME") ?? return .None
-        let path = "$home/.blood/toolchains/v$version/share/migrations/$name"
-        if !std.sys.Fs.exists(path)? { return .None }
-        .Some(std.sys.Fs.read_text(path)?)
+pub layer ArtifactFetcher.Live: ArtifactFetcher needs { std.sys.Env, std.sys.Fs, MigrateProc } {
+    fn read(version: str, name: str, offline: bool) -> Option<str> fails { std.sys.IoError, std.Malformed } {
+        let home = std.sys.Env.var("HOME")
+        if home is .Some(root) {
+            let installed = "$root/.blood/toolchains/v$version/share/migrations/$name"
+            if std.sys.Fs.exists(installed)? { return .Some(std.sys.Fs.read_text(installed)?) }
+            let cached = "$root/.cache/blood-migrate/v$version/$name"
+            if std.sys.Fs.exists(cached)? { return .Some(std.sys.Fs.read_text(cached)?) }
+        }
+        if offline { return .None }
+        let url = "https://github.com/anomalyco/blood/releases/download/v$version/$name"
+        let output = MigrateProc.run("curl", ["--fail", "--location", "--silent", "--show-error", "--max-time", "30", "--proto", "=https", "--proto-redir", "=https", url], ".")?
+        let downloaded = match output.status {
+            .Code { code } => code == 0,
+            .Signal { .. } | .Unknown => false,
+        }
+        if !downloaded { return .None }
+        if home is .Some(root) {
+            let cache_dir = "$root/.cache/blood-migrate/v$version"
+            std.sys.Fs.make_dir_all(cache_dir)?
+            std.sys.Fs.write_atomic("$cache_dir/$name", std.bytes.of_str(output.stdout).view_of())?
+        }
+        .Some(output.stdout)
     }
 }
 
 pub layer ArtifactFetcher.Fake: ArtifactFetcher {
-    fn read(_version: str, _name: str) -> Option<str> { .None }
+    fn read(version: str, name: str, offline: bool) -> Option<str> {
+        if offline { return .None }
+        if name == "api-diff.txt" && version == "0.0.2" {
+            return .Some("## Changed (1)\n- fn api.old_two() -> u64\n+ fn api.new_two() -> u64\n")
+        }
+        if name == "api-diff.txt" && version == "0.0.3" {
+            return .Some("## Changed (1)\n- fn api.old_three() -> u64\n+ fn api.new_three() -> u64\n")
+        }
+        .None
+    }
 }

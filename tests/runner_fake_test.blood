@@ -45,3 +45,22 @@ test "a failed check with no diagnostics is a tool error" {
         assert result.report.message == "blood check failed without diagnostics"
     }
 }
+
+test "diff aggregates artifacts from every intermediate version" {
+    provide { std.sys.MemFs, blood_migrate.services.MigrateFs.Live, blood_migrate.services.MigrateProc.Fake, blood_migrate.services.ArtifactFetcher.Fake } {
+        let request = Request { mode: .Diff, from: .Some("0.0.1"), to: .Some("0.0.3") }
+        let result = execute(request)?
+        assert result.exit_code == 0
+        assert result.report.artifact_steps.len() == 2
+        assert result.report.message.contains("rename 2")
+    }
+}
+
+test "offline mode fails instead of skipping a missing intermediate artifact" {
+    provide { std.sys.MemFs, blood_migrate.services.MigrateFs.Live, blood_migrate.services.MigrateProc.Fake, blood_migrate.services.ArtifactFetcher.Fake } {
+        let request = Request { mode: .Diff, from: .Some("0.0.1"), to: .Some("0.0.3"), offline: true }
+        let result = execute(request)?
+        assert result.exit_code == 2
+        assert result.report.message.contains("missing local api-diff for 0.0.2")
+    }
+}
