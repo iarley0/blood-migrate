@@ -1,0 +1,80 @@
+namespace blood_migrate.text_edit
+
+pub struct TextEdit {
+    pub file: str
+    pub start: u64
+    pub end: u64
+    pub replacement: str
+    pub rule_id: str
+    pub reason: str
+}
+
+@derive(Copy)
+pub enum EditError { InvalidRange, Overlap, Utf8Boundary }
+
+pub fn offset_at_line_col(text: str, line: u64, col: u64) -> Option<u64> {
+    if line == 0 || col == 0 { return .None }
+    let current_line = 1u64
+    let start = 0u64
+    for i in 0..text.len() {
+        if current_line == line { break }
+        if text.byte(i) == '\n' {
+            current_line += 1
+            start = i + 1
+        }
+    }
+    if current_line != line { return .None }
+    let end = text.find_from("\n", start) ?? text.len()
+    let at = start
+    for _ in 0..col - 1 {
+        if at >= end { return .None }
+        let decoded = std.text.decode_char(text, at)
+        at += decoded.len
+    }
+    if at > end || !text.is_char_boundary(at) { return .None }
+    .Some(at)
+}
+
+pub fn apply_edits(text: str, mut edits: Vec<TextEdit>) -> str fails { EditError, std.Malformed } {
+    edits.sort_by { a, b =>
+        if a.start > b.start { .Less } else if a.start < b.start { .Greater } else { .Equal }
+    }
+    let previous_start: Option<u64> = .None
+    for edit in edits {
+        if edit.start > edit.end || edit.end > text.len() { fail .InvalidRange }
+        if !text.is_char_boundary(edit.start) || !text.is_char_boundary(edit.end) { fail .Utf8Boundary }
+        if previous_start is .Some(previous) {
+            if edit.end > previous || edit.start == previous { fail .Overlap }
+        }
+        previous_start = .Some(edit.start)
+    }
+    let out = std.bytes.Bytes.new()
+    let cursor = 0u64
+    for offset in 0..edits.len() {
+        let edit = edits.get_view(edits.len() - offset - 1) ?? continue
+        out.push_str(text[cursor..edit.start])
+        out.push_str(edit.replacement)
+        cursor = edit.end
+    }
+    out.push_str(text[cursor..])
+    out.to_str()?
+}
+
+pub fn unified_diff(path: str, before: str, after: str) -> str fails { std.Malformed } {
+    if before == after { return "" }
+    let old_lines = before.lines()
+    let new_lines = after.lines()
+    let out = std.bytes.Bytes.new()
+    out.push_str("--- ")
+    out.push_str(path)
+    out.push_str("\n+++ ")
+    out.push_str(path)
+    out.push_str("\n@@ -1,")
+    out.push_u64(old_lines.len())
+    out.push_str(" +1,")
+    out.push_u64(new_lines.len())
+    out.push_str(" @@\n")
+    for line in old_lines { out.push_str("-"); out.push_str(line); out.push_str("\n") }
+    for line in new_lines { out.push_str("+"); out.push_str(line); out.push_str("\n") }
+    out.to_str()?
+}

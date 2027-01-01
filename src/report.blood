@@ -1,0 +1,71 @@
+namespace blood_migrate.report
+
+@derive(std.Json)
+pub struct MigrationReport {
+    pub from_version: str
+    pub to_version: str
+    pub passes_run: u64
+    pub auto_fixed_count: u64
+    pub rolled_back_files: Vec<str>
+    pub remaining_diagnostics: Vec<blood_migrate.planner.ManualItem>
+    pub artifact_steps: Vec<str>
+    pub diff: str
+    pub clean: bool
+    pub message: str
+}
+
+pub fn empty(from_version: str, to_version: str) -> MigrationReport {
+    MigrationReport {
+        from_version: from_version.clone(),
+        to_version: to_version.clone(),
+        passes_run: 0,
+        auto_fixed_count: 0,
+        rolled_back_files: [],
+        remaining_diagnostics: [],
+        artifact_steps: [],
+        diff: "",
+        clean: false,
+        message: "",
+    }
+}
+
+pub fn json(report: MigrationReport) -> str {
+    std.json.encode(report)
+}
+
+pub fn human(report: MigrationReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("blood-migrate ")
+    out.push_str(report.from_version)
+    out.push_str(" -> ")
+    out.push_str(report.to_version)
+    out.push_str("\n")
+    out.push_str(report.message)
+    out.push_str("\nPasses: ")
+    out.push_u64(report.passes_run)
+    out.push_str("; automatic edits: ")
+    out.push_u64(report.auto_fixed_count)
+    out.push_str("; rollbacks: ")
+    out.push_u64(report.rolled_back_files.len())
+    out.push_str("\n")
+    if !report.diff.is_empty() {
+        out.push_str(report.diff)
+        out.push_str("\n")
+    }
+    for item in report.remaining_diagnostics {
+        out.push_str("manual: ")
+        out.push_str(item.file)
+        out.push_str(":")
+        out.push_u64(item.line)
+        out.push_str(" [")
+        out.push_str(item.code)
+        out.push_str("] ")
+        out.push_str(item.message)
+        out.push_str("\n")
+        if !item.upgrade_note.is_empty() {
+            out.push_str(item.upgrade_note)
+            out.push_str("\n")
+        }
+    }
+    out.to_str() ?? ""
+}

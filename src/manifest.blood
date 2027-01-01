@@ -1,0 +1,40 @@
+namespace blood_migrate.manifest
+
+pub fn pinned_version(text: str) -> Option<str> {
+    for line in text.lines() {
+        let line = line.trim()
+        if line.starts_with("toolchain:") {
+            let value = line[10..].trim()
+            if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+                return .Some(value[1..value.len() - 1].clone())
+            }
+            if value.len() >= 2 && value.starts_with("'") && value.ends_with("'") {
+                return .Some(value[1..value.len() - 1].clone())
+            }
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+pub fn replace_pin(text: str, version: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let changed = false
+    for line in text.lines() {
+        if !changed && line.trim().starts_with("toolchain:") {
+            let indent = line[..(line.len() - line.trim().len())]
+            out.push_str(indent)
+            out.push_str("toolchain: \"")
+            out.push_str(version)
+            out.push_str("\"\n")
+            changed = true
+        } else {
+            out.push_str(line)
+            out.push_str("\n")
+        }
+    }
+    if text.ends_with("\n") { out.to_str() ?? "" } else {
+        let value = out.to_str() ?? ""
+        if value.ends_with("\n") { value[..value.len() - 1].clone() } else { value }
+    }
+}

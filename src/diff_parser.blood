@@ -1,0 +1,171 @@
+namespace blood_migrate.diff_parser
+
+pub enum RuleKind {
+    RenameSymbol { old_path: str, new_path: str },
+    RenameEnumVariant { enum_name: str, old_variant: str, new_variant: str },
+    MoveModule { old_module: str, new_module: str },
+    SignatureChanged { symbol: str },
+    Removed { symbol: str },
+}
+
+pub struct MigrationRule { pub kind: RuleKind }
+
+pub fn parse(text: str) -> Vec<MigrationRule> {
+    let section = ""
+    let old_line: Option<str> = .None
+    let rules: Vec<MigrationRule> = []
+    for line in text.lines() {
+        if line.starts_with("## Removed") { section = "removed"; old_line = .None; continue }
+        if line.starts_with("## Changed") { section = "changed"; old_line = .None; continue }
+        if line.starts_with("## Added") { section = "added"; old_line = .None; continue }
+        if section == "removed" && line.starts_with("- ") {
+            if api_symbol(line[2..]) is .Some((_, symbol)) {
+                rules.push(MigrationRule { kind: .Removed { symbol } })
+            }
+        }
+        if section == "changed" {
+            if line.starts_with("- ") {
+                old_line = .Some(line[2..].clone())
+            } else if line.starts_with("+ ") {
+                if old_line is .Some(old) {
+                    let old_symbol = api_symbol(old)
+                    let new_symbol = api_symbol(line[2..])
+                    if old_symbol is .Some((old_kind, old_name)) {
+                        if new_symbol is .Some((new_kind, new_name)) {
+                            let kind = enum_variant_rename(old, line[2..]) ?? classify_change((old_kind, move old_name), (new_kind, move new_name))
+                            rules.push(MigrationRule { kind })
+                        }
+                    }
+                }
+                old_line = .None
+            }
+        }
+    }
+    rules
+}
+
+fn api_symbol(line: str) -> Option<(str, str)> {
+    let trimmed = line.trim()
+    let split = trimmed.find(" ") ?? trimmed.len()
+    if split == trimmed.len() { return .None }
+    let kind = trimmed[..split].clone()
+    let body = trimmed[split + 1..].trim()
+    let end = body.len()
+    for marker in ["(", ":", "{"] {
+        let at = body.find(marker) ?? body.len()
+        if at < end { end = at }
+    }
+    if kind == "const" {
+        let at = body.find(" =") ?? body.len()
+        if at < end { end = at }
+    }
+    let symbol = body[..end].trim()
+    if symbol.is_empty() { .None } else { .Some((kind, symbol.clone())) }
+}
+
+fn classify_change(move old: (str, str), move new: (str, str)) -> RuleKind {
+    let (old_kind, old_name) = old
+    let (new_kind, new_name) = new
+    if old_kind != new_kind || old_name == new_name { return .SignatureChanged { symbol: old_name } }
+    let (old_prefix, old_leaf) = split_symbol(old_name)
+    let (new_prefix, new_leaf) = split_symbol(new_name)
+    if old_prefix == new_prefix && old_leaf != new_leaf {
+        .RenameSymbol { old_path: old_name, new_path: new_name }
+    } else if old_leaf == new_leaf {
+        .MoveModule { old_module: old_prefix, new_module: new_prefix }
+    } else {
+        .SignatureChanged { symbol: old_name }
+    }
+}
+
+fn enum_variant_rename(old_line: str, new_line: str) -> Option<RuleKind> {
+    let (old_kind, old_enum) = api_symbol(old_line) ?? return .None
+    let (new_kind, new_enum) = api_symbol(new_line) ?? return .None
+    if old_kind != "enum" || new_kind != "enum" || old_enum != new_enum { return .None }
+    let old_variants = enum_variants(old_line) ?? return .None
+    let new_variants = enum_variants(new_line) ?? return .None
+    let removed: Option<str> = .None
+    let added: Option<str> = .None
+    for old_variant in old_variants {
+        let exact = false
+        let same_name = false
+        for new_variant in new_variants {
+            if old_variant == new_variant { exact = true }
+            if variant_name(old_variant) == variant_name(new_variant) { same_name = true }
+        }
+        if exact { continue }
+        if same_name || removed.is_some() { return .None }
+        removed = .Some(old_variant.clone())
+    }
+    for new_variant in new_variants {
+        let exact = false
+        let same_name = false
+        for old_variant in old_variants {
+            if new_variant == old_variant { exact = true }
+            if variant_name(new_variant) == variant_name(old_variant) { same_name = true }
+        }
+        if exact { continue }
+        if same_name || added.is_some() { return .None }
+        added = .Some(new_variant.clone())
+    }
+    if removed is .Some(old_variant) && added is .Some(new_variant) {
+        return .Some(.RenameEnumVariant {
+            enum_name: old_enum,
+            old_variant: variant_name(old_variant) ?? return .None,
+            new_variant: variant_name(new_variant) ?? return .None,
+        })
+    }
+    .None
+}
+
+fn enum_variants(line: str) -> Option<Vec<str>> {
+    let start = line.find("{") ?? return .None
+    let end = line.len()
+    for i in start + 1..line.len() { if line.byte(i) == '}' { end = i } }
+    if end == line.len() { return .None }
+    let body = line[start + 1..end]
+    let variants: Vec<str> = []
+    let item_start = 0u64
+    let depth = 0u64
+    for i in 0..body.len() {
+        let byte = body.byte(i)
+        if byte == '{' || byte == '(' || byte == '[' { depth += 1 }
+        else if byte == '}' || byte == ')' || byte == ']' { if depth > 0 { depth -= 1 } }
+        else if byte == ',' && depth == 0 {
+            let item = body[item_start..i].trim()
+            if !item.is_empty() { variants.push(item.clone()) }
+            item_start = i + 1
+        }
+    }
+    let item = body[item_start..].trim()
+    if !item.is_empty() { variants.push(item.clone()) }
+    if variants.is_empty() { .None } else { .Some(variants) }
+}
+
+fn variant_name(variant: str) -> Option<str> {
+    let end = variant.len()
+    for i in 0..variant.len() {
+        let byte = variant.byte(i)
+        if byte == ' ' || byte == '(' || byte == '{' { end = i; break }
+    }
+    if end == 0 { .None } else { .Some(variant[..end].clone()) }
+}
+
+fn split_symbol(symbol: str) -> (str, str) {
+    let dot: Option<u64> = .None
+    for i in 0..symbol.len() { if symbol.byte(i) == '.' { dot = .Some(i) } }
+    if dot is .Some(at) { (symbol[..at].clone(), symbol[at + 1..].clone()) } else { ("", symbol.clone()) }
+}
+
+test "recognizes a one-for-one enum variant rename" {
+    let rules = parse("## Changed\n- enum api.Color { Red, Blue }\n+ enum api.Color { Red, Azure }\n")
+    assert rules.len() == 1
+    match rules[0].kind {
+        .RenameEnumVariant { enum_name, old_variant, new_variant } => {
+            assert enum_name == "api.Color"
+            assert old_variant == "Blue"
+            assert new_variant == "Azure"
+        },
+        _ => assert false,
+    }
+}

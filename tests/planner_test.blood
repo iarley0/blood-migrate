@@ -1,0 +1,54 @@
+namespace blood_migrate.planner
+
+test "renames only the symbol at the reported location" {
+    let diagnostic = blood_migrate.diagnostics.CompilerDiagnostic {
+        file: "src/main.blood", line: 1, col: 1, code: "unknown_symbol",
+        message: "unknown old_fn", raw: "unknown old_fn at src/main.blood:1:1",
+    }
+    let rules: Vec<blood_migrate.diff_parser.MigrationRule> = [blood_migrate.diff_parser.MigrationRule {
+        kind: .RenameSymbol { old_path: "api.old_fn", new_path: "api.new_fn" },
+    }]
+    let plan = plan_file("src/main.blood", "old_fn()\n", [diagnostic], rules, "")
+    assert plan.edits.len() == 1
+    assert plan.manual_items.is_empty()
+    assert plan.edits[0].replacement == "new_fn"
+}
+
+test "ambiguous symbols stay manual" {
+    let diagnostic = blood_migrate.diagnostics.CompilerDiagnostic {
+        file: "src/main.blood", line: 1, col: 2, code: "unknown_symbol",
+        message: "unknown old_fn", raw: "unknown old_fn at src/main.blood:1:2",
+    }
+    let rules: Vec<blood_migrate.diff_parser.MigrationRule> = [blood_migrate.diff_parser.MigrationRule {
+        kind: .RenameSymbol { old_path: "api.old_fn", new_path: "api.new_fn" },
+    }]
+    let plan = plan_file("src/main.blood", "old_fn()\n", [diagnostic], rules, "")
+    assert plan.edits.is_empty()
+    assert plan.manual_items.len() == 1
+}
+
+test "renames a moved module at the diagnostic location" {
+    let diagnostic = blood_migrate.diagnostics.CompilerDiagnostic {
+        file: "src/main.blood", line: 1, col: 1, code: "unbound_name",
+        message: "oldmod.foo", raw: "oldmod.foo at src/main.blood:1:1",
+    }
+    let rules: Vec<blood_migrate.diff_parser.MigrationRule> = [blood_migrate.diff_parser.MigrationRule {
+        kind: .MoveModule { old_module: "oldmod", new_module: "newmod" },
+    }]
+    let plan = plan_file("src/main.blood", "oldmod.foo()\n", [diagnostic], rules, "")
+    assert plan.edits.len() == 1
+    assert plan.edits[0].replacement == "newmod"
+}
+
+test "renames an enum variant at the diagnostic location" {
+    let diagnostic = blood_migrate.diagnostics.CompilerDiagnostic {
+        file: "src/main.blood", line: 1, col: 7, code: "unknown_variant",
+        message: "unknown Blue", raw: "unknown Blue at src/main.blood:1:7",
+    }
+    let rules: Vec<blood_migrate.diff_parser.MigrationRule> = [blood_migrate.diff_parser.MigrationRule {
+        kind: .RenameEnumVariant { enum_name: "api.Color", old_variant: "Blue", new_variant: "Azure" },
+    }]
+    let plan = plan_file("src/main.blood", "Color.Blue\n", [diagnostic], rules, "")
+    assert plan.edits.len() == 1
+    assert plan.edits[0].replacement == "Azure"
+}

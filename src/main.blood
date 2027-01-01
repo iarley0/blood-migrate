@@ -1,0 +1,13 @@
+namespace blood_migrate
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, blood_migrate.services.MigrateFs.Live, blood_migrate.services.MigrateProc.Live, blood_migrate.services.ArtifactFetcher.Live } {
+        blood_migrate.cli.run(std.os.args()) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("blood-migrate: I/O error\n"); 2 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("blood-migrate: malformed input\n"); 2 },
+            blood_migrate.text_edit.EditError.InvalidRange => { std.sys.Stdio.eprintln("blood-migrate: invalid edit range\n"); 2 },
+            blood_migrate.text_edit.EditError.Overlap => { std.sys.Stdio.eprintln("blood-migrate: overlapping edits\n"); 2 },
+            blood_migrate.text_edit.EditError.Utf8Boundary => { std.sys.Stdio.eprintln("blood-migrate: edit splits a UTF-8 character\n"); 2 },
+        }
+    }
+}

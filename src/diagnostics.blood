@@ -1,0 +1,66 @@
+namespace blood_migrate.diagnostics
+
+pub struct CompilerDiagnostic {
+    pub file: str
+    pub line: u64
+    pub col: u64
+    pub code: str
+    pub message: str
+    pub raw: str
+}
+
+pub fn parse_json(text: str) -> Vec<CompilerDiagnostic> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    let payload = root.field("diagnostics")?.decode<Vec<str>>()?
+    let diagnostics: Vec<CompilerDiagnostic> = []
+    for raw in payload {
+        if parse_one(raw) is .Some(diagnostic) {
+            diagnostics.push(move diagnostic)
+        } else {
+            diagnostics.push(CompilerDiagnostic {
+                file: "",
+                line: 0,
+                col: 0,
+                code: "unparsed",
+                message: raw.clone(),
+                raw: raw.clone(),
+            })
+        }
+    }
+    diagnostics
+}
+
+fn parse_one(raw: str) -> Option<CompilerDiagnostic> {
+    let reject = raw.find(" rejected ") ?? raw.len()
+    if reject == raw.len() { return .None }
+    let code_start = reject + 10
+    let code_end = raw.find_from(":", code_start) ?? raw.len()
+    if code_end == raw.len() { return .None }
+    let location_start = raw.find_from(" at ", code_end + 1) ?? raw.len()
+    if location_start == raw.len() { return .None }
+    let code = raw[code_start..code_end].trim().clone()
+    let message = raw[code_end + 1..location_start].trim().clone()
+    let tail = raw[location_start + 4..]
+    let location_end = tail.find(" (") ?? (tail.find("\n") ?? tail.len())
+    let location = tail[..location_end]
+    let previous_colon = location.len()
+    let last_colon = location.len()
+    for i in 0..location.len() {
+        if location.byte(i) == ':' {
+            previous_colon = last_colon
+            last_colon = i
+        }
+    }
+    if previous_colon == location.len() || last_colon == location.len() { return .None }
+    let line = std.num.parse_u64(location[previous_colon + 1..last_colon]) ?? 0
+    let col = std.num.parse_u64(location[last_colon + 1..]) ?? 0
+    if line == 0 || col == 0 { return .None }
+    .Some(CompilerDiagnostic {
+        file: location[..previous_colon].clone(),
+        line,
+        col,
+        code,
+        message,
+        raw: raw.clone(),
+    })
+}

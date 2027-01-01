@@ -1,0 +1,87 @@
+namespace blood_migrate.cli
+
+struct Parsed {
+    request: Option<blood_migrate.runner.Request>
+    json: bool
+    help: bool
+}
+
+pub fn run(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, blood_migrate.services.MigrateFs, blood_migrate.services.MigrateProc, blood_migrate.services.ArtifactFetcher }
+    fails { std.sys.IoError, std.Malformed, blood_migrate.text_edit.EditError } {
+    let parsed = parse_args(args)
+    if parsed.help {
+        std.sys.Stdio.write_out(usage())?
+        return 0
+    }
+    if parsed.request is .Some(request) {
+        let result = blood_migrate.runner.execute(request)?
+        let output = if parsed.json { blood_migrate.report.json(result.report) } else { blood_migrate.report.human(result.report) }
+        std.sys.Stdio.write_out(output)?
+        result.exit_code
+    } else {
+        std.sys.Stdio.eprintln("blood-migrate: invalid command or flags\n")
+        std.sys.Stdio.eprintln(usage())
+        2
+    }
+}
+
+fn parse_args(args: Vec<str>) -> Parsed {
+    if args.is_empty() { return Parsed { request: .None, json: false, help: false } }
+    let command = args[0]
+    let mode = if command == "plan" { blood_migrate.runner.Mode.Plan }
+        else if command == "apply" { blood_migrate.runner.Mode.Apply }
+        else if command == "diff" { blood_migrate.runner.Mode.Diff }
+        else if command == "--help" || command == "-h" { return Parsed { request: .None, json: false, help: true } }
+        else { return Parsed { request: .None, json: false, help: false } }
+    let request = blood_migrate.runner.Request { mode }
+    let json = false
+    let i = 1u64
+    while (i < args.len()) {
+        let arg = args[i]
+        if arg == "--json" { json = true; i += 1; continue }
+        if arg == "--offline" { i += 1; continue }
+        if arg == "--dry-run" {
+            if request.mode is .Apply { request.mode = .Plan }
+            i += 1
+            continue
+        }
+        if arg == "--allow-dirty" { request.allow_dirty = true; i += 1; continue }
+        if arg == "--no-native-rewrite" { request.native_rewrite = false; i += 1; continue }
+        if arg == "--to" || arg == "--from" || arg == "--path" || arg == "--api-diff" || arg == "--upgrade-md" || arg == "--max-passes" {
+            if i + 1 >= args.len() { return Parsed { request: .None, json: false, help: false } }
+            let value = args[i + 1].clone()
+            if arg == "--to" { request.to = .Some(value) }
+            else if arg == "--from" { request.from = .Some(value) }
+            else if arg == "--path" { request.path = value }
+            else if arg == "--api-diff" { request.api_diff = .Some(value) }
+            else if arg == "--upgrade-md" { request.upgrade_md = .Some(value) }
+            else {
+                let passes = std.num.parse_u64(value) ?? 0
+                if passes == 0 { return Parsed { request: .None, json: false, help: false } }
+                request.max_passes = passes
+            }
+            i += 2
+            continue
+        }
+        return Parsed { request: .None, json: false, help: false }
+    }
+    if request.to.is_none() || (request.mode is .Diff && request.from.is_none()) {
+        Parsed { request: .None, json: false, help: false }
+    } else {
+        Parsed { request: .Some(request), json, help: false }
+    }
+}
+
+fn usage() -> str {
+    "Usage:\n  blood-migrate plan --to VERSION [--from VERSION] [--path DIR] [--api-diff FILE] [--upgrade-md FILE] [--json]\n  blood-migrate apply --to VERSION [--from VERSION] [--path DIR] [--allow-dirty] [--max-passes N] [--no-native-rewrite] [--offline] [--dry-run] [--api-diff FILE] [--upgrade-md FILE] [--json]\n  blood-migrate diff --from VERSION --to VERSION [--api-diff FILE] [--upgrade-md FILE] [--json]\n"
+}
+
+test "apply dry-run is dispatched as a plan" {
+    let parsed = parse_args(["apply", "--to", "0.0.30", "--dry-run"])
+    if parsed.request is .Some(request) {
+        assert request.mode is .Plan
+    } else {
+        assert false
+    }
+}

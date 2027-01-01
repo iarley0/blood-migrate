@@ -1,0 +1,30 @@
+namespace blood_migrate.diff_parser
+
+test "parses a real 0.0.26 api-diff excerpt" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("tests/fixtures/api-diff-v0.0.26-excerpt.txt")?
+        let rules = parse(text)
+        let removed = 0u64
+        let changed = 0u64
+        for rule in rules {
+            match rule.kind {
+                .Removed { .. } => removed += 1,
+                .SignatureChanged { .. } => changed += 1,
+                .RenameSymbol { .. } | .RenameEnumVariant { .. } | .MoveModule { .. } => (),
+            }
+        }
+        assert removed == 1
+        assert changed == 2
+    }
+}
+
+test "malformed diff fragments never trap" {
+    verify.property(seed: 31, trials: 128) { mut t =>
+        let pick = t.pick(4)
+        let text = if pick == 0 { "## Changed\n+ fn lonely()\n" }
+            else if pick == 1 { "## Removed\n- ??\n## Added\n+ ???\n" }
+            else if pick == 2 { "## Changed\n- fn x()\n+ fn y()\n- bad\n" }
+            else { "not an api diff\n" }
+        parse(text).len() < 10
+    }
+}

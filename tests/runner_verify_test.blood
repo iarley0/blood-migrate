@@ -1,0 +1,55 @@
+namespace blood_migrate.runner
+
+@derive(Copy)
+struct SafetyModel {}
+
+impl verify.Model<u64, u8> for SafetyModel {
+    fn init(_model: SafetyModel, mut states: Vec<u64>) {
+        states.push(8)
+    }
+
+    fn actions(_model: SafetyModel, state: u64, mut actions: Vec<u8>) {
+        if state % 8 < 5 { actions.push(0); actions.push(1); actions.push(2) }
+    }
+
+    fn step(_model: SafetyModel, state: u64, action: u8) -> Option<u64> {
+        let passes = state % 8
+        if passes >= 5 { return .None }
+        if action == 0 { .Some(passes + 1 + 16) }
+        else if action == 1 { .Some(passes + 1 + 8 + 32) }
+        else { .Some(passes + 1 + ((state / 8) % 2) * 8 + 64) }
+    }
+
+    fn check(_model: SafetyModel, state: u64, mut broken: Vec<verify.FailureId>) {
+        if state % 8 > 5 { broken.push(verify.FailureId.invariant("runner", .Custom("max passes exceeded"))) }
+        if (state / 32) % 2 == 1 && (state / 16) % 2 == 1 {
+            broken.push(verify.FailureId.invariant("runner", .Custom("rollback changed the original file")))
+        }
+        if (state / 64) % 2 == 1 && (state / 16) % 2 == 1 {
+            broken.push(verify.FailureId.invariant("runner", .Custom("plan wrote a file")))
+        }
+    }
+}
+
+impl verify.Named<u8> for SafetyModel {
+    fn action_name(_model: SafetyModel, action: u8) -> str {
+        if action == 0 { "improve" } else if action == 1 { "regress-and-rollback" } else { "plan" }
+    }
+}
+
+test "model checks rollback, dry-run, and pass bounds" {
+    let spec = verify.spec<SafetyModel, u64, u8>(SafetyModel {})
+    let space = spec.explore(verify.ExploreOptions { max_states: .Some(100), max_depth: .Some(6) })
+    assert space.is_exhausted()
+}
+
+test "property: only an improved or clean equal-count patch is kept" {
+    verify.property(seed: 91, trials: 128) { mut t =>
+        let before = t.pick(10)
+        let after = t.pick(10)
+        let removed = t.pick(2) == 1
+        let introduced = t.pick(2) == 1
+        let expected = after < before || (after == before && removed && !introduced)
+        patch_is_safe(before, after, PatchSafety { target_removed: removed, introduced_new: introduced }) == expected
+    }
+}

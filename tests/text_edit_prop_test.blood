@@ -1,0 +1,29 @@
+namespace blood_migrate.text_edit
+
+test "property: single byte edits preserve text outside the edit" {
+    verify.property(seed: 71, trials: 128) { mut t =>
+        let source = "abcdef"
+        let start = t.pick(6)
+        let edits: Vec<TextEdit> = [TextEdit {
+            file: "x.blood", start, end: start + 1, replacement: "X", rule_id: "r", reason: "test",
+        }]
+        let changed: Option<str> = try apply_edits(source, mut edits)
+        if changed is .Some(value) {
+            value[..start] == source[..start] && value[start..start + 1] == "X" && value[start + 1..] == source[start + 1..]
+        } else { false }
+    }
+}
+
+test "rejects overlapping edits and invalid UTF-8 boundaries" {
+    let overlap: Vec<TextEdit> = [
+        TextEdit { file: "x", start: 1, end: 4, replacement: "a", rule_id: "a", reason: "" },
+        TextEdit { file: "x", start: 3, end: 5, replacement: "b", rule_id: "b", reason: "" },
+    ]
+    let rejected: Option<str> = try apply_edits("abcdef", mut overlap)
+    assert rejected.is_none()
+    let split: Vec<TextEdit> = [
+        TextEdit { file: "x", start: 1, end: 2, replacement: "x", rule_id: "r", reason: "" },
+    ]
+    let invalid_utf8: Option<str> = try apply_edits("é", mut split)
+    assert invalid_utf8.is_none()
+}

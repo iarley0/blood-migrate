@@ -1,0 +1,8 @@
+namespace blood_migrate.manifest
+
+test "reads and updates an existing pin" {
+    let source = "Package {\n    name: \"sample\"\n    toolchain: \"0.0.25\"\n}\n"
+    assert pinned_version(source) is .Some("0.0.25")
+    let updated = replace_pin(source, "0.0.30")
+    assert updated.contains("toolchain: \"0.0.30\"")
+}

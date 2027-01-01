@@ -1,0 +1,38 @@
+namespace blood_migrate.runner
+
+test "plan does not write through the in-memory file system" {
+    provide { std.sys.MemFs, blood_migrate.services.MigrateFs.Live, blood_migrate.services.MigrateProc.Fake, blood_migrate.services.ArtifactFetcher.Fake } {
+        std.sys.Fs.make_dir_all("/project-clean")?
+        blood_migrate.services.MigrateFs.write_atomic("/project-clean/main.blood", "old_fn\n")?
+        let request = Request { mode: .Plan, from: .Some("0.0.1"), to: .Some("0.0.2"), path: "/project-clean", native_rewrite: false }
+        let result = execute(request)?
+        assert result.exit_code == 0
+        assert blood_migrate.services.MigrateFs.read_text("/project-clean/main.blood")? == "old_fn\n"
+    }
+}
+
+test "a non-improving file patch is rolled back exactly" {
+    provide { std.sys.MemFs, blood_migrate.services.MigrateFs.Live, blood_migrate.services.MigrateProc.Fake, blood_migrate.services.ArtifactFetcher.Fake } {
+        std.sys.Fs.make_dir_all("/project")?
+        blood_migrate.services.MigrateFs.write_atomic("/project/main.blood", "old_fn\n")?
+        blood_migrate.services.MigrateFs.write_atomic("/project/api-diff.txt", "## Changed (1)\n- fn api.old_fn()\n+ fn api.new_fn()\n")?
+        let request = Request {
+            mode: .Apply, from: .Some("0.0.1"), to: .Some("0.0.2"), path: "/project",
+            native_rewrite: false, api_diff: .Some("/project/api-diff.txt"),
+        }
+        let result = execute(request)?
+        assert result.exit_code == 1
+        assert result.report.rolled_back_files.len() == 1
+        assert result.report.rolled_back_files[0] == "main.blood"
+        assert blood_migrate.services.MigrateFs.read_text("/project/main.blood")? == "old_fn\n"
+    }
+}
+
+test "apply blocks when git status is unavailable" {
+    provide { std.sys.MemFs, blood_migrate.services.MigrateFs.Live, blood_migrate.services.MigrateProc.Fake, blood_migrate.services.ArtifactFetcher.Fake } {
+        let request = Request { mode: .Apply, from: .Some("0.0.1"), to: .Some("0.0.2"), path: "/project-no-git", native_rewrite: false }
+        let result = execute(request)?
+        assert result.exit_code == 2
+        assert result.report.message.contains("Git status is unavailable")
+    }
+}

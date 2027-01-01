@@ -1,0 +1,132 @@
+namespace blood_migrate.planner
+
+@derive(std.Json)
+pub struct ManualItem {
+    pub file: str
+    pub line: u64
+    pub code: str
+    pub message: str
+    pub upgrade_note: str
+}
+
+pub struct MigrationPlan {
+    pub edits: Vec<blood_migrate.text_edit.TextEdit>
+    pub manual_items: Vec<ManualItem>
+}
+
+pub fn plan_file(
+    file: str,
+    source: str,
+    diagnostics: Vec<blood_migrate.diagnostics.CompilerDiagnostic>,
+    rules: Vec<blood_migrate.diff_parser.MigrationRule>,
+    upgrade: str,
+) -> MigrationPlan {
+    let edits: Vec<blood_migrate.text_edit.TextEdit> = []
+    let manual_items: Vec<ManualItem> = []
+    let matched: Vec<bool> = Vec.filled(diagnostics.len(), false)
+    for rule in rules {
+        let rename: Option<(str, str)> = match rule.kind {
+            .RenameSymbol { old_path, new_path } => .Some((leaf(old_path), leaf(new_path))),
+            .RenameEnumVariant { old_variant, new_variant, .. } => .Some((old_variant.clone(), new_variant.clone())),
+            .MoveModule { old_module, new_module } => .Some((old_module.clone(), new_module.clone())),
+            .SignatureChanged { .. } | .Removed { .. } => .None,
+        }
+        if rename is .Some((old_name, new_name)) {
+            for i in 0..diagnostics.len() {
+                if matched[i] { continue }
+                let diagnostic = diagnostics.get_view(i) ?? continue
+                if diagnostic.file != file || !diagnostic.message.contains(old_name) { continue }
+                if rename_at(file, source, diagnostic.line, diagnostic.col, old_name, new_name, diagnostic.code) is .Some(edit) {
+                    edits.push(move edit)
+                    matched[i] = true
+                }
+            }
+        }
+    }
+    for i in 0..diagnostics.len() {
+        if matched[i] { continue }
+        if diagnostics.get_view(i) is .Some(diagnostic) {
+            manual_items.push(ManualItem {
+                file: diagnostic.file.clone(),
+                line: diagnostic.line,
+                code: diagnostic.code.clone(),
+                message: diagnostic.message.clone(),
+                upgrade_note: note_for(diagnostic.code, upgrade),
+            })
+        }
+    }
+    MigrationPlan { edits, manual_items }
+}
+
+fn rename_at(
+    file: str,
+    source: str,
+    line: u64,
+    col: u64,
+    old_name: str,
+    new_name: str,
+    code: str,
+) -> Option<blood_migrate.text_edit.TextEdit> {
+    let start = blood_migrate.text_edit.offset_at_line_col(source, line, col) ?? return .None
+    let end = start + old_name.len()
+    if end > source.len() || source[start..end] != old_name { return .None }
+    if start > 0 && is_name_byte(source.byte(start - 1)) { return .None }
+    if end < source.len() && is_name_byte(source.byte(end)) { return .None }
+    .Some(blood_migrate.text_edit.TextEdit {
+        file: file.clone(),
+        start,
+        end,
+        replacement: new_name.clone(),
+        rule_id: old_name.clone(),
+        reason: code.clone(),
+    })
+}
+
+fn is_name_byte(byte: u8) -> bool {
+    byte >= 128 || byte == '_' || (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9')
+}
+
+fn leaf(path: str) -> str {
+    let dot: Option<u64> = .None
+    for i in 0..path.len() { if path.byte(i) == '.' { dot = .Some(i) } }
+    if dot is .Some(at) { path[at + 1..].clone() } else { path.clone() }
+}
+
+pub fn note_for(code: str, upgrade: str) -> str {
+    let found = upgrade.find(code) ?? upgrade.len()
+    if found == upgrade.len() { return "" }
+    let start = 0u64
+    let end = upgrade.len()
+    let at = 0u64
+    while at < upgrade.len() {
+        let line_end = upgrade.find_from("\n", at) ?? upgrade.len()
+        let line = upgrade[at..line_end]
+        let heading = line.starts_with("## ") || line.starts_with("### ")
+        if heading && at <= found { start = at }
+        else if heading && at > found { end = at; break }
+        at = line_end + 1
+    }
+    upgrade[start..end].trim().clone()
+}
+
+test "manual notes come from the matching upgrade section" {
+    let diagnostic = blood_migrate.diagnostics.CompilerDiagnostic {
+        file: "src/main.blood", line: 3, col: 1, code: "view_escapes",
+        message: "view escapes", raw: "view_escapes at src/main.blood:3:1",
+    }
+    let upgrade = "# Upgrade\n\n## Build changes\nignore this\n\n## Ownership\nview_escapes requires a fresh binding\n\n## Other\nnot this\n"
+    let plan = plan_file("src/main.blood", "", [diagnostic], [], upgrade)
+    assert plan.manual_items.len() == 1
+    assert plan.manual_items[0].upgrade_note.contains("## Ownership")
+    assert !plan.manual_items[0].upgrade_note.contains("## Other")
+}
+
+test "extracts the ownership note from the real upgrade sheet" {
+    provide { std.sys.Host } {
+        let upgrade = std.sys.Fs.read_text("tests/fixtures/UPGRADE-v0.0.30.md")?
+        let note = note_for("view_escapes", upgrade)
+        assert note.contains("### Rebinding a lent local")
+        assert note.contains("view_escapes")
+        assert !note.contains("pkg/grammar")
+    }
+}

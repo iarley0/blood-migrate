@@ -1,0 +1,461 @@
+namespace blood_migrate.runner
+
+@derive(Copy)
+pub enum Mode { Plan, Apply, Diff }
+
+@derive(Copy)
+pub struct PatchSafety {
+    pub target_removed: bool
+    pub introduced_new: bool
+}
+
+pub struct Request {
+    pub mode: Mode
+    pub from: Option<str> = .None
+    pub to: Option<str> = .None
+    pub path: str = "."
+    pub max_passes: u64 = 5
+    pub allow_dirty: bool = false
+    pub native_rewrite: bool = true
+    pub api_diff: Option<str> = .None
+    pub upgrade_md: Option<str> = .None
+}
+
+pub struct Outcome {
+    pub report: blood_migrate.report.MigrationReport
+    pub exit_code: u8
+}
+
+pub fn patch_is_safe(before_errors: u64, after_errors: u64, safety: PatchSafety) -> bool {
+    after_errors < before_errors || (after_errors == before_errors && safety.target_removed && !safety.introduced_new)
+}
+
+struct CheckResult {
+    diagnostics: Vec<blood_migrate.diagnostics.CompilerDiagnostic>
+    error: str
+}
+
+pub fn execute(request: Request) -> Outcome
+    needs { blood_migrate.services.MigrateFs, blood_migrate.services.MigrateProc, blood_migrate.services.ArtifactFetcher }
+    fails { std.sys.IoError, std.Malformed, blood_migrate.text_edit.EditError } {
+    let to = request.to ?? return failed("", "", "--to is required")
+    let discovered: Option<str> = if request.from.is_none() { discover_from(request.path)? } else { Option.None }
+    let from = if request.from is .Some(version) { version.clone() } else {
+        if discovered is .Some(version) { version.clone() } else {
+            return failed("", to, "--from is required when no toolchain pin is present")
+        }
+    }
+    let from_patch = version_patch(from) ?? return failed(from, to, "versions must use 0.0.x")
+    let to_patch = version_patch(to) ?? return failed(from, to, "versions must use 0.0.x")
+    if to_patch < from_patch { return failed(from, to, "--to must be the same version or newer than --from") }
+    let (rules, upgrade, artifact_steps) = load_artifacts(request, from, to, from_patch, to_patch)?
+    let report = blood_migrate.report.empty(from, to)
+    report.artifact_steps = artifact_steps
+    if request.mode is .Diff {
+        report.message = rule_summary(rules)
+        report.clean = true
+        return Outcome { report, exit_code: 0 }
+    }
+    if request.mode is .Apply && !request.allow_dirty {
+        if !git_is_clean(request.path)? {
+            report.message = "working tree is not clean or Git status is unavailable; pass --allow-dirty to continue"
+            return Outcome { report, exit_code: 2 }
+        }
+    }
+    if request.mode is .Apply && request.native_rewrite && from != to {
+        let output = run_rewrite(from, to, request.path, request.allow_dirty)?
+        if !succeeded(output) {
+            report.message = failure_text(output, "blood rewrite failed")
+            return Outcome { report, exit_code: 2 }
+        }
+    }
+    let checked = check_project(request.path)
+    if !checked.error.is_empty() {
+        report.message = checked.error
+        return Outcome { report, exit_code: 2 }
+    }
+    let current = checked.diagnostics
+    if request.mode is .Plan {
+        let plan = plan_all(request.path, current, rules, upgrade)?
+        report.diff = render_plan(request.path, plan.edits)?
+        report.remaining_diagnostics = plan.manual_items
+        report.passes_run = if current.is_empty() { 0 } else { 1 }
+        report.clean = current.is_empty()
+        report.message = if report.clean { "no diagnostics" } else { "preview only; no files were written" }
+        return Outcome { report, exit_code: if report.clean { 0 } else { 1 } }
+    }
+    let after = apply_passes(request, from, to, rules, upgrade, move current, move report)?
+    after
+}
+
+fn apply_passes(
+    request: Request,
+    from: str,
+    to: str,
+    rules: Vec<blood_migrate.diff_parser.MigrationRule>,
+    upgrade: str,
+    move diagnostics: Vec<blood_migrate.diagnostics.CompilerDiagnostic>,
+    move report: blood_migrate.report.MigrationReport,
+) -> Outcome
+    needs { blood_migrate.services.MigrateFs, blood_migrate.services.MigrateProc }
+    fails { std.sys.IoError, std.Malformed, blood_migrate.text_edit.EditError } {
+    let diff = std.bytes.Bytes.new()
+    for pass in 0..request.max_passes {
+        if diagnostics.is_empty() { break }
+        report.passes_run += 1
+        let plan = plan_all(request.path, diagnostics, rules, upgrade)?
+        for item in plan.manual_items { record_manual(mut report, item) }
+        if plan.edits.is_empty() { break }
+        let files = unique_edit_files(plan.edits)
+        let made_progress = false
+        for file in files {
+            let source_path = std.path.join(request.path, file)
+            let before = blood_migrate.services.MigrateFs.read_text(source_path)?
+            let file_edits = edits_for_file(plan.edits, file)
+            let after_text = blood_migrate.text_edit.apply_edits(before, mut file_edits)?
+            let edit_diff = blood_migrate.text_edit.unified_diff(file, before, after_text)?
+            if request.mode is .Plan {
+                diff.push_str(edit_diff)
+            } else {
+                blood_migrate.services.MigrateFs.write_atomic(source_path, after_text)?
+                let checked = check_project(request.path)
+                if !checked.error.is_empty() {
+                    blood_migrate.services.MigrateFs.write_atomic(source_path, before)?
+                    report.message = checked.error
+                    return Outcome { report, exit_code: 2 }
+                }
+                let targets = diagnostics_for_file(diagnostics, file)
+                if improves(diagnostics, checked.diagnostics, targets) {
+                    diagnostics = checked.diagnostics
+                    report.auto_fixed_count += file_edits.len()
+                    diff.push_str(edit_diff)
+                    made_progress = true
+                } else {
+                    blood_migrate.services.MigrateFs.write_atomic(source_path, before)?
+                    report.rolled_back_files.push(file.clone())
+                    let targets = diagnostics_for_file(diagnostics, file)
+                    for target in targets {
+                        record_manual(mut report, blood_migrate.planner.ManualItem {
+                            file: target.file.clone(), line: target.line, code: target.code.clone(),
+                            message: "patch was rolled back because blood check did not improve",
+                            upgrade_note: "",
+                        })
+                    }
+                }
+            }
+        }
+        if request.mode is .Plan || !made_progress { break }
+        if pass + 1 == request.max_passes { report.message = "maximum passes reached" }
+    }
+    if request.mode is .Apply && !request.native_rewrite {
+        update_manifest_pin(request.path, to)?
+    }
+    report.diff = diff.to_str()?
+    if !diagnostics.is_empty() {
+        let final_plan = plan_all(request.path, diagnostics, rules, upgrade)?
+        for item in final_plan.manual_items { record_manual(mut report, item) }
+    }
+    report.clean = diagnostics.is_empty()
+    if report.message.is_empty() {
+        report.message = if report.clean { "migration complete" } else { "manual review required" }
+    }
+    let exit_code = if report.clean { 0 } else { 1 }
+    Outcome { report, exit_code }
+}
+
+fn load_artifacts(
+    request: Request,
+    from: str,
+    to: str,
+    from_patch: u64,
+    to_patch: u64,
+) -> (Vec<blood_migrate.diff_parser.MigrationRule>, str, Vec<str>)
+    needs { blood_migrate.services.MigrateFs, blood_migrate.services.ArtifactFetcher }
+    fails { std.sys.IoError, std.Malformed } {
+    let rules: Vec<blood_migrate.diff_parser.MigrationRule> = []
+    let steps: Vec<str> = []
+    let upgrade = ""
+    if request.api_diff is .Some(local_diff) {
+        let diff_path = local_path(request.path, local_diff)
+        let diff = blood_migrate.services.MigrateFs.read_text(diff_path)?
+        let parsed = blood_migrate.diff_parser.parse(diff)
+        for rule in parsed { rules.push(copy_rule(rule)) }
+        steps.push("$from -> $to (local api-diff)")
+    } else if from_patch < to_patch {
+        for patch in from_patch + 1..=to_patch {
+            let version = version_for(patch)
+            if blood_migrate.services.ArtifactFetcher.read(version, "api-diff.txt")? is .Some(diff) {
+                let parsed = blood_migrate.diff_parser.parse(diff)
+                for rule in parsed { rules.push(copy_rule(rule)) }
+                steps.push("$version api-diff")
+                if blood_migrate.services.ArtifactFetcher.read(version, "UPGRADE.md")? is .Some(notes) {
+                    upgrade = notes.clone()
+                }
+            }
+        }
+    }
+    if request.upgrade_md is .Some(local_upgrade) {
+        upgrade = blood_migrate.services.MigrateFs.read_text(local_path(request.path, local_upgrade))?
+    } else if upgrade.is_empty() {
+        upgrade = blood_migrate.services.ArtifactFetcher.read(to, "UPGRADE.md")? ?? ""
+    }
+    (rules, upgrade, steps)
+}
+
+fn plan_all(
+    root: str,
+    diagnostics: Vec<blood_migrate.diagnostics.CompilerDiagnostic>,
+    rules: Vec<blood_migrate.diff_parser.MigrationRule>,
+    upgrade: str,
+) -> blood_migrate.planner.MigrationPlan
+    needs { blood_migrate.services.MigrateFs }
+    fails { std.sys.IoError, std.Malformed } {
+    let edits: Vec<blood_migrate.text_edit.TextEdit> = []
+    let manual_items: Vec<blood_migrate.planner.ManualItem> = []
+    let seen: Vec<str> = []
+    for i in 0..diagnostics.len() {
+        let diagnostic = diagnostics.get_view(i) ?? continue
+        if diagnostic.file.is_empty() {
+            manual_items.push(manual(diagnostic, upgrade))
+            continue
+        }
+        if seen.contains(diagnostic.file) { continue }
+        seen.push(diagnostic.file.clone())
+        let source_path = local_path(root, diagnostic.file)
+        if !blood_migrate.services.MigrateFs.exists(source_path)? {
+            manual_items.push(manual(diagnostic, upgrade))
+            continue
+        }
+        let source = blood_migrate.services.MigrateFs.read_text(source_path)?
+        let file_diagnostics: Vec<blood_migrate.diagnostics.CompilerDiagnostic> = []
+        for j in 0..diagnostics.len() {
+            let other = diagnostics.get_view(j) ?? continue
+            if other.file == diagnostic.file { file_diagnostics.push(copy_diagnostic(other)) }
+        }
+        let planned = blood_migrate.planner.plan_file(diagnostic.file, source, file_diagnostics, rules, upgrade)
+        for edit in planned.edits { edits.push(copy_edit(edit)) }
+        for item in planned.manual_items { manual_items.push(copy_manual(item)) }
+    }
+    blood_migrate.planner.MigrationPlan { edits, manual_items }
+}
+
+fn render_plan(root: str, edits: Vec<blood_migrate.text_edit.TextEdit>) -> str
+    needs { blood_migrate.services.MigrateFs }
+    fails { std.sys.IoError, std.Malformed, blood_migrate.text_edit.EditError } {
+    let out = std.bytes.Bytes.new()
+    for file in unique_edit_files(edits) {
+        let path = local_path(root, file)
+        let before = blood_migrate.services.MigrateFs.read_text(path)?
+        let after = blood_migrate.text_edit.apply_edits(before, mut edits_for_file(edits, file))?
+        out.push_str(blood_migrate.text_edit.unified_diff(file, before, after)?)
+    }
+    out.to_str()?
+}
+
+fn run_rewrite(from: str, to: str, path: str, allow_dirty: bool) -> std.sys.Output
+    needs { blood_migrate.services.MigrateProc }
+    fails { std.sys.IoError } {
+    let args: Vec<str> = ["rewrite", "--from", from.clone(), "--to", to.clone()]
+    args.push("--apply")
+    if allow_dirty { args.push("--allow-dirty") }
+    blood_migrate.services.MigrateProc.run("blood", args, path)?
+}
+
+fn check_project(path: str) -> CheckResult needs { blood_migrate.services.MigrateProc } {
+    let output = blood_migrate.services.MigrateProc.run("blood", ["check", "--json"], path) catch {
+        std.sys.IoError { .. } => return CheckResult { diagnostics: [], error: "could not run blood check" },
+    }
+    let diagnostics = blood_migrate.diagnostics.parse_json(output.stdout) catch {
+        std.json.Bad { .. } => return CheckResult { diagnostics: [], error: "blood check emitted unsupported JSON" },
+    }
+    CheckResult { diagnostics, error: "" }
+}
+
+fn git_is_clean(path: str) -> bool needs { blood_migrate.services.MigrateProc } fails { std.sys.IoError } {
+    let output = blood_migrate.services.MigrateProc.run("git", ["status", "--porcelain"], path)?
+    if !succeeded(output) { return false }
+    output.stdout.trim().is_empty()
+}
+
+fn update_manifest_pin(root: str, version: str) needs { blood_migrate.services.MigrateFs } fails { std.sys.IoError, std.Malformed } {
+    let package = local_path(root, "package.blood")
+    let workspace = local_path(root, "workspace.blood")
+    let path = if blood_migrate.services.MigrateFs.exists(package)? { package } else { workspace }
+    if !blood_migrate.services.MigrateFs.exists(path)? { return }
+    let text = blood_migrate.services.MigrateFs.read_text(path)?
+    if blood_migrate.manifest.pinned_version(text) is .Some(_) {
+        blood_migrate.services.MigrateFs.write_atomic(path, blood_migrate.manifest.replace_pin(text, version))?
+    }
+}
+
+fn discover_from(root: str) -> Option<str> needs { blood_migrate.services.MigrateFs } fails { std.sys.IoError, std.Malformed } {
+    let package = local_path(root, "package.blood")
+    let workspace = local_path(root, "workspace.blood")
+    let path = if blood_migrate.services.MigrateFs.exists(package)? { package } else { workspace }
+    if !blood_migrate.services.MigrateFs.exists(path)? { return .None }
+    blood_migrate.manifest.pinned_version(blood_migrate.services.MigrateFs.read_text(path)?)
+}
+
+fn local_path(root: str, path: str) -> str {
+    if path.starts_with("/") { path.clone() } else { std.path.join(root, path) }
+}
+
+fn copy_diagnostic(d: view blood_migrate.diagnostics.CompilerDiagnostic) -> blood_migrate.diagnostics.CompilerDiagnostic {
+    blood_migrate.diagnostics.CompilerDiagnostic {
+        file: d.file.clone(), line: d.line, col: d.col, code: d.code.clone(), message: d.message.clone(), raw: d.raw.clone(),
+    }
+}
+
+fn copy_rule(rule: view blood_migrate.diff_parser.MigrationRule) -> blood_migrate.diff_parser.MigrationRule {
+    match rule.kind {
+        .RenameSymbol { old_path, new_path } => blood_migrate.diff_parser.MigrationRule {
+            kind: .RenameSymbol { old_path: old_path.clone(), new_path: new_path.clone() },
+        },
+        .RenameEnumVariant { enum_name, old_variant, new_variant } => blood_migrate.diff_parser.MigrationRule {
+            kind: .RenameEnumVariant { enum_name: enum_name.clone(), old_variant: old_variant.clone(), new_variant: new_variant.clone() },
+        },
+        .MoveModule { old_module, new_module } => blood_migrate.diff_parser.MigrationRule {
+            kind: .MoveModule { old_module: old_module.clone(), new_module: new_module.clone() },
+        },
+        .SignatureChanged { symbol } => blood_migrate.diff_parser.MigrationRule {
+            kind: .SignatureChanged { symbol: symbol.clone() },
+        },
+        .Removed { symbol } => blood_migrate.diff_parser.MigrationRule {
+            kind: .Removed { symbol: symbol.clone() },
+        },
+    }
+}
+
+fn copy_edit(edit: view blood_migrate.text_edit.TextEdit) -> blood_migrate.text_edit.TextEdit {
+    blood_migrate.text_edit.TextEdit {
+        file: edit.file.clone(), start: edit.start, end: edit.end, replacement: edit.replacement.clone(),
+        rule_id: edit.rule_id.clone(), reason: edit.reason.clone(),
+    }
+}
+
+fn copy_manual(item: view blood_migrate.planner.ManualItem) -> blood_migrate.planner.ManualItem {
+    blood_migrate.planner.ManualItem {
+        file: item.file.clone(), line: item.line, code: item.code.clone(), message: item.message.clone(),
+        upgrade_note: item.upgrade_note.clone(),
+    }
+}
+
+fn record_manual(mut report: blood_migrate.report.MigrationReport, item: blood_migrate.planner.ManualItem) {
+    let exists = false
+    for old in report.remaining_diagnostics {
+        if old.file == item.file && old.line == item.line && old.code == item.code && old.message == item.message {
+            exists = true
+        }
+    }
+    if !exists { report.remaining_diagnostics.push(copy_manual(item)) }
+}
+
+fn manual(d: view blood_migrate.diagnostics.CompilerDiagnostic, upgrade: str) -> blood_migrate.planner.ManualItem {
+    blood_migrate.planner.ManualItem {
+        file: d.file.clone(), line: d.line, code: d.code.clone(), message: d.message.clone(),
+        upgrade_note: blood_migrate.planner.note_for(d.code, upgrade),
+    }
+}
+
+fn diagnostics_for_file(
+    diagnostics: Vec<blood_migrate.diagnostics.CompilerDiagnostic>,
+    file: str,
+) -> Vec<blood_migrate.diagnostics.CompilerDiagnostic> {
+    let selected: Vec<blood_migrate.diagnostics.CompilerDiagnostic> = []
+    for d in diagnostics {
+        if d.file == file { selected.push(copy_diagnostic(d)) }
+    }
+    selected
+}
+
+fn edits_for_file(edits: Vec<blood_migrate.text_edit.TextEdit>, file: str) -> Vec<blood_migrate.text_edit.TextEdit> {
+    let selected: Vec<blood_migrate.text_edit.TextEdit> = []
+    for edit in edits {
+        if edit.file == file {
+            selected.push(blood_migrate.text_edit.TextEdit {
+                file: edit.file.clone(), start: edit.start, end: edit.end, replacement: edit.replacement.clone(),
+                rule_id: edit.rule_id.clone(), reason: edit.reason.clone(),
+            })
+        }
+    }
+    selected
+}
+
+fn unique_edit_files(edits: Vec<blood_migrate.text_edit.TextEdit>) -> Vec<str> {
+    let files: Vec<str> = []
+    for edit in edits { if !files.contains(edit.file) { files.push(edit.file.clone()) } }
+    files
+}
+
+fn improves(
+    before: Vec<blood_migrate.diagnostics.CompilerDiagnostic>,
+    after: Vec<blood_migrate.diagnostics.CompilerDiagnostic>,
+    targets: Vec<blood_migrate.diagnostics.CompilerDiagnostic>,
+) -> bool {
+    let removed_target = false
+    for target in targets {
+        let remains = false
+        for item in after { if item.raw == target.raw { remains = true } }
+        if !remains { removed_target = true }
+    }
+    let introduced_new = false
+    for item in after {
+        let existed = false
+        for prior in before { if prior.raw == item.raw { existed = true } }
+        if !existed { introduced_new = true }
+    }
+    patch_is_safe(before.len(), after.len(), PatchSafety { target_removed: removed_target, introduced_new })
+}
+
+fn succeeded(output: std.sys.Output) -> bool {
+    match output.status {
+        .Code { code } => code == 0,
+        .Signal { .. } | .Unknown => false,
+    }
+}
+
+fn failure_text(output: std.sys.Output, fallback: str) -> str {
+    if !output.stderr.trim().is_empty() { output.stderr.clone() }
+    else if !output.stdout.trim().is_empty() { output.stdout.clone() }
+    else { fallback.clone() }
+}
+
+fn failed(from: str, to: str, message: str) -> Outcome {
+    let report = blood_migrate.report.empty(from, to)
+    report.message = message.clone()
+    Outcome { report, exit_code: 2 }
+}
+
+fn version_patch(version: str) -> Option<u64> {
+    let parts = version.split(".")
+    if parts.len() != 3 || parts[0] != "0" || parts[1] != "0" { return .None }
+    let patch = std.num.parse_u64(parts[2]) ?? std.u64.MAX
+    if patch == std.u64.MAX { .None } else { .Some(patch) }
+}
+
+fn version_for(patch: u64) -> str {
+    let out = "0.0."
+    std.text.push_u64(mut out, patch)
+    out
+}
+
+fn rule_summary(rules: Vec<blood_migrate.diff_parser.MigrationRule>) -> str {
+    let renames = 0u64
+    let moves = 0u64
+    let signatures = 0u64
+    let removed = 0u64
+    for rule in rules {
+        match rule.kind {
+            .RenameSymbol { .. } | .RenameEnumVariant { .. } => renames += 1,
+            .MoveModule { .. } => moves += 1,
+            .SignatureChanged { .. } => signatures += 1,
+            .Removed { .. } => removed += 1,
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("migration rules: rename "); out.push_u64(renames)
+    out.push_str(", move "); out.push_u64(moves)
+    out.push_str(", signature "); out.push_u64(signatures)
+    out.push_str(", removed "); out.push_u64(removed)
+    out.to_str() ?? ""
+}

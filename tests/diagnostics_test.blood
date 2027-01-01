@@ -1,0 +1,31 @@
+namespace blood_migrate.diagnostics
+
+test "decodes the installed compiler diagnostics schema" {
+    let json = "{\"route\":\"query-v2\",\"ok\":false,\"diagnostics\":[\"[check] rejected type_mismatch: expected `u64`, found `str` (blood_migrate.broken) at schema_probe.blood:4:5 (expr 0)\\n --> schema_probe.blood:4:5\"]}"
+    let diagnostics = parse_json(json)?
+    assert diagnostics.len() == 1
+    let diagnostic = diagnostics.get_view(0) ?? return
+    assert diagnostic.file == "schema_probe.blood"
+    assert diagnostic.line == 4
+    assert diagnostic.col == 5
+    assert diagnostic.code == "type_mismatch"
+}
+
+test "parses the captured blood check output" {
+    provide { std.sys.Host } {
+        let json = std.sys.Fs.read_text("tests/fixtures/check-json-v0.0.30.json")?
+        let diagnostics = parse_json(json)?
+        assert diagnostics.len() == 1
+        let diagnostic = diagnostics.get_view(0) ?? return
+        assert diagnostic.file == "schema_probe.blood"
+        assert diagnostic.line == 4
+        assert diagnostic.col == 5
+        assert diagnostic.code == "type_mismatch"
+    }
+}
+
+test "keeps unknown diagnostic text as manual" {
+    let diagnostics = parse_json("{\"diagnostics\":[\"future compiler format\"]}")?
+    assert diagnostics.len() == 1
+    assert diagnostics[0].code == "unparsed"
+}

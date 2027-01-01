@@ -1,0 +1,10 @@
+# api-diff: 544 removed, 197 changed, 807 added
+## Removed (544)
+- const bitmap.DENSE_MAGIC: u32 = 0x534e_4442u32
+## Changed (197)
+- const blood_core.CACHE_FORMAT: u32 = 37
++ const blood_core.CACHE_FORMAT: u32 = 43
+- struct walk.Entry { path: str, rel: str, name: str, kind: std.sys.FileKind, depth: u64 }
++ struct walk.Entry { path: std.path.OsPath, rel: std.path.OsPath, name: std.path.OsPath, kind: std.sys.FileKind, depth: u64 }
+## Added (807)
++ const image.MAX_RASTER_SAMPLES16: u64 = 268_435_456 / 2

@@ -1,0 +1,72 @@
+namespace blood_migrate.services
+
+pub service MigrateFs {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed }
+    fn write_atomic(path: str, text: str) fails { std.sys.IoError }
+    fn exists(path: str) -> bool fails { std.sys.IoError }
+}
+
+pub layer MigrateFs.Live: MigrateFs needs { std.sys.Fs } {
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        std.sys.Fs.read_text(path)?
+    }
+
+    fn write_atomic(path: str, text: str) fails { std.sys.IoError } {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+    }
+
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        std.sys.Fs.exists(path)?
+    }
+}
+
+pub service MigrateProc {
+    fn run(program: str, args: [str], cwd: str) -> std.sys.Output fails { std.sys.IoError }
+}
+
+pub layer MigrateProc.Live: MigrateProc needs { std.sys.Process } {
+    fn run(program: str, args: [str], cwd: str) -> std.sys.Output fails { std.sys.IoError } {
+        let command_args: Vec<str> = ["BLOOD_TOOLCHAIN=local", program.clone()]
+        for arg in args { command_args.push(arg.clone()) }
+        std.sys.Process.run_status(std.sys.Command {
+            program: "env",
+            args: command_args,
+            cwd: cwd.clone(),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 0,
+        })?
+    }
+}
+
+pub layer MigrateProc.Fake: MigrateProc {
+    fn run(program: str, args: [str], cwd: str) -> std.sys.Output {
+        if program == "git" && cwd.ends_with("-no-git") {
+            return std.sys.Output { status: .Code { code: 128 }, stdout: "", stderr: "fatal: not a git repository" }
+        }
+        let is_check = false
+        for arg in args { if arg == "check" { is_check = true } }
+        let stdout = if program == "blood" && is_check {
+            if cwd.ends_with("-clean") { "{\"diagnostics\":[]}" }
+            else { "{\"diagnostics\":[\"[check] rejected unknown_symbol: unknown old_fn at main.blood:1:1 (expr 0)\"]}" }
+        } else { "" }
+        std.sys.Output { status: .Code { code: 0 }, stdout, stderr: "" }
+    }
+}
+
+pub service ArtifactFetcher {
+    fn read(version: str, name: str) -> Option<str> fails { std.sys.IoError, std.Malformed }
+}
+
+pub layer ArtifactFetcher.Live: ArtifactFetcher needs { std.sys.Env, std.sys.Fs } {
+    fn read(version: str, name: str) -> Option<str> fails { std.sys.IoError, std.Malformed } {
+        let home = std.sys.Env.var("HOME") ?? return .None
+        let path = "$home/.blood/toolchains/v$version/share/migrations/$name"
+        if !std.sys.Fs.exists(path)? { return .None }
+        .Some(std.sys.Fs.read_text(path)?)
+    }
+}
+
+pub layer ArtifactFetcher.Fake: ArtifactFetcher {
+    fn read(_version: str, _name: str) -> Option<str> { .None }
+}
