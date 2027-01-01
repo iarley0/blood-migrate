@@ -46,6 +46,9 @@ pub layer MigrateProc.Fake: MigrateProc {
         }
         let is_check = false
         for arg in args { if arg == "check" { is_check = true } }
+        if program == "blood" && is_check && cwd.ends_with("-empty-failure") {
+            return std.sys.Output { status: .Code { code: 1 }, stdout: "{\"diagnostics\":[]}", stderr: "check failed" }
+        }
         let stdout = if program == "blood" && is_check {
             if cwd.ends_with("-clean") { "{\"diagnostics\":[]}" }
             else { "{\"diagnostics\":[\"[check] rejected unknown_symbol: unknown old_fn at main.blood:1:1 (expr 0)\"]}" }

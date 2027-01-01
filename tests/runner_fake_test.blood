@@ -36,3 +36,12 @@ test "apply blocks when git status is unavailable" {
         assert result.report.message.contains("Git status is unavailable")
     }
 }
+
+test "a failed check with no diagnostics is a tool error" {
+    provide { std.sys.MemFs, blood_migrate.services.MigrateFs.Live, blood_migrate.services.MigrateProc.Fake, blood_migrate.services.ArtifactFetcher.Fake } {
+        let request = Request { mode: .Plan, from: .Some("0.0.1"), to: .Some("0.0.2"), path: "/project-empty-failure", native_rewrite: false }
+        let result = execute(request)?
+        assert result.exit_code == 2
+        assert result.report.message == "blood check failed without diagnostics"
+    }
+}

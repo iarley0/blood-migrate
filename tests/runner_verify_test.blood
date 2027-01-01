@@ -15,18 +15,27 @@ impl verify.Model<u64, u8> for SafetyModel {
     fn step(_model: SafetyModel, state: u64, action: u8) -> Option<u64> {
         let passes = state % 8
         if passes >= 5 { return .None }
-        if action == 0 { .Some(passes + 1 + 16) }
-        else if action == 1 { .Some(passes + 1 + 8 + 32) }
-        else { .Some(passes + 1 + ((state / 8) % 2) * 8 + 64) }
+        let content = (state / 8) % 2
+        let snapshot = (state / 16) % 2
+        if action == 0 {
+            let safety = PatchSafety { target_removed: true, introduced_new: false }
+            if patch_is_safe(1, 0, safety) { .Some(passes + 1 + (1 - content) * 8 + content * 16) }
+            else { .None }
+        } else if action == 1 {
+            let safety = PatchSafety { target_removed: true, introduced_new: true }
+            if patch_is_safe(1, 1, safety) { .Some(passes + 1 + (1 - content) * 8 + content * 16) }
+            else { .Some(passes + 1 + snapshot * 8 + snapshot * 16 + 32) }
+        } else {
+            .Some(passes + 1 + content * 8 + content * 16 + 64)
+        }
     }
 
     fn check(_model: SafetyModel, state: u64, mut broken: Vec<verify.FailureId>) {
         if state % 8 > 5 { broken.push(verify.FailureId.invariant("runner", .Custom("max passes exceeded"))) }
-        if (state / 32) % 2 == 1 && (state / 16) % 2 == 1 {
-            broken.push(verify.FailureId.invariant("runner", .Custom("rollback changed the original file")))
-        }
-        if (state / 64) % 2 == 1 && (state / 16) % 2 == 1 {
-            broken.push(verify.FailureId.invariant("runner", .Custom("plan wrote a file")))
+        let content = (state / 8) % 2
+        let snapshot = (state / 16) % 2
+        if ((state / 32) % 2 == 1 || (state / 64) % 2 == 1) && content != snapshot {
+            broken.push(verify.FailureId.invariant("runner", .Custom("rollback or plan changed file contents")))
         }
     }
 }
@@ -37,7 +46,7 @@ impl verify.Named<u8> for SafetyModel {
     }
 }
 
-test "model checks rollback, dry-run, and pass bounds" {
+test "model checks patch policy, rollback, dry-run, and pass bounds" {
     let spec = verify.spec<SafetyModel, u64, u8>(SafetyModel {})
     let space = spec.explore(verify.ExploreOptions { max_states: .Some(100), max_depth: .Some(6) })
     assert space.is_exhausted()

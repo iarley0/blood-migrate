@@ -265,8 +265,15 @@ fn check_project(path: str) -> CheckResult needs { blood_migrate.services.Migrat
     let output = blood_migrate.services.MigrateProc.run("blood", ["check", "--json"], path) catch {
         std.sys.IoError { .. } => return CheckResult { diagnostics: [], error: "could not run blood check" },
     }
+    let succeeded = match output.status {
+        .Code { code } => code == 0,
+        .Signal { .. } | .Unknown => false,
+    }
     let diagnostics = blood_migrate.diagnostics.parse_json(output.stdout) catch {
         std.json.Bad { .. } => return CheckResult { diagnostics: [], error: "blood check emitted unsupported JSON" },
+    }
+    if !succeeded && diagnostics.is_empty() {
+        return CheckResult { diagnostics: [], error: "blood check failed without diagnostics" }
     }
     CheckResult { diagnostics, error: "" }
 }

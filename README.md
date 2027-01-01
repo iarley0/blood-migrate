@@ -12,6 +12,7 @@ blood check
 blood lint
 blood test
 blood build --opt 1 -o blood-migrate
+python3 tests/e2e.py ./blood-migrate
 ```
 
 Coloque o executável em um diretório no `PATH` para chamar `blood-migrate` de outros projetos.
